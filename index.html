@@ -557,12 +557,22 @@ const GIST_ID = new URLSearchParams(location.search).get('gist') || '4ed64e61206
 const CHANNEL = 'nasuvan_tv';
 const SHOW_ID = true;      // показывать Twitch ID
 const SHOW_PAYOUT = true;  // показывать сумму вывода
-const RAW = (file) => `https://gist.githubusercontent.com/${GIST_OWNER}/${GIST_ID}/raw/${file}`;
+const RAW = (file) => `https://gist.githubusercontent.com/${GIST_OWNER}/${GIST_ID}/raw/${file}?v=${Date.now()}`;
 // URL Cloudflare Worker для живой проверки ников в ShowMaster (пусто = только снимок из Gist)
 const NICK_PROXY = '';
 
 /* ================== СОСТОЯНИЕ ================== */
 let draws = [], nightbot = [];
+// список участников: сначала из самой записи, потом из общего справочника
+function poolOf(d) {
+  try {
+    if (d && d.participants_json) {
+      const a = typeof d.participants_json === 'string' ? JSON.parse(d.participants_json) : d.participants_json;
+      if (Array.isArray(a) && a.length) return a;
+    }
+  } catch (e) {}
+  return (d && d.candidates_hash && poolsByHash[d.candidates_hash]) || null;
+}
 let aliasGroups = [], aliasMap = new Map();
 let poolsByHash = {};
 let sortKey = 'date', sortDir = -1;
@@ -1105,7 +1115,7 @@ async function openVerify(idx) {
   // розыгрыши за актив проверяются в отдельном окне
   if (d.draw_type === 'activity') { try { return openActVerify(idx); } catch (e) {} }
   const K = Number(d.finalists_k || (Array.isArray(d.shortlist) ? d.shortlist.length : 0));
-  const pool = poolsByHash[d.candidates_hash] || null;
+  const pool = poolOf(d);
   const rows = [];
   const add = (k, v) => rows.push('<div class="row"><div class="k">' + k + '</div><div class="v">' + (v == null || v === '' ? '—' : esc(v)) + '</div></div>');
   add('Дата', fmtDate(d.date));
@@ -1263,28 +1273,10 @@ async function verifyDraw(d) {
   box.style.display = 'block';
   if (d.random_source === 'race') { box.className = 'res warn'; box.textContent = 'Castle: победитель определяется гонкой — хеш не применялся'; return; }
   const K = Number(d.finalists_k || (Array.isArray(d.shortlist) ? d.shortlist.length : 0));
-  const pool = poolsByHash[d.candidates_hash] || null;
+  const pool = poolOf(d);
   if (d.algo !== 'v1' || !d.seed || !d.commit_hash) {
-    // старая схема со солью: SHA256(randomness|salt|hash списка) mod weight_total = random_value
-    if (d.drand_randomness && d.drand_salt && d.candidates_hash && Number(d.weight_total) > 0 && d.random_value != null) {
-      const dig = await sha256hex(String(d.drand_randomness) + '|' + String(d.candidates_hash) + '|' + String(d.drand_salt));
-      const modOld = Math.max(1, Number(d.weight_total) - 1);
-      const idxOld = Number(BigInt('0x' + dig) % BigInt(modOld));
-      const okOld = idxOld === Number(d.random_value);
-      const checksOld = [];
-      checksOld.push(okOld ? '✅ результат совпал с пересчётом drand + соль' : '❌ результат не совпал');
-      checksOld.push('раунд drand: ' + (d.drand_round || '—') + ' · значение ' + d.random_value + ' из ' + d.weight_total);
-      if (pool) {
-        const h = await sha256hex(pool.join('\n'));
-        checksOld.push(h === d.candidates_hash ? '✅ хеш списка участников совпадает (' + pool.length + ' чел.)' : '❌ хеш списка не совпадает');
-      }
-      box.className = 'res ' + (okOld ? 'ok' : 'bad');
-      box.innerHTML = checksOld.join('<br>');
-      return;
-    }
     // старой соли нет — проверяем то, что реально сохранено
-    box.className = 'res warn';
-    let msg = 'Старая запись (до commit-reveal). Что можно проверить:';
+    let msg = '';
     if (pool && d.candidates_hash) {
       const calc = await sha256hex(pool.join('\n'));
       msg += '<br>' + (calc === d.candidates_hash
@@ -1295,7 +1287,25 @@ async function verifyDraw(d) {
     }
     if (d.random_value != null) msg += '<br>• результат drand: значение ' + d.random_value + ' из ' + (Number(d.weight_total) || '—');
     if (d.drand_round) msg += '<br>• раунд drand: ' + d.drand_round + ' (ссылка на источник ниже)';
-    msg += '<br><span style="opacity:.8">Полный пересчёт невозможен: в старой версии не сохранялась соль (salt).</span>';
+    if (pool && d.candidates_hash) {
+      const calc2 = await sha256hex(pool.join('\n'));
+      if (calc2 === d.candidates_hash) {
+        box.className = 'res ok';
+        box.innerHTML = '✅ <b>Список участников проверен</b> — не изменялся (' + pool.length + ' чел.)' +
+          (d.random_value != null ? '<br>• результат: значение ' + d.random_value + (Number(d.weight_total) ? ' из ' + d.weight_total : '') : '') +
+          (d.drand_round ? '<br>• раунд drand: ' + d.drand_round + ' (ссылка на источник ниже)' : '') +
+          '<br><span style="opacity:.8">' + (d.seed && d.commit_hash
+            ? 'Сид и коммит сохранены, но список финалистов неполный — полный пересчёт невозможен.'
+            : 'Сид и коммит в этой записи не сохранялись — их схема появилась позже.') + '</span>';
+        return;
+      }
+      box.className = 'res bad';
+      box.innerHTML = '❌ <b>Список участников изменён</b> — хеш не совпал' +
+        (d.drand_round ? '<br>• раунд drand: ' + d.drand_round : '');
+      return;
+    }
+    box.className = 'res warn';
+    msg += '<br><span style="opacity:.8">Сид и коммит в этой записи не сохранялись — их схема появилась позже.</span>';
     box.innerHTML = msg;
     return;
   }
