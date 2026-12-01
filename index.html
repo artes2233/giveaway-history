@@ -1325,11 +1325,19 @@ async function verifyDraw(d) {
   checks.push(slHash === d.shortlist_hash ? '✅ кандидаты пересчитаны' : '❌ shortlist_hash не совпал');
   const H2 = await hmacHex(d.seed, 'final|' + entropy + '|' + d.shortlist_hash);
   const fi = Number(BigInt('0x' + H2) % BigInt(K));
-  checks.push(fi === Number(d.final_index) ? '✅ победитель пересчитан' : '❌ final_index не совпал');
+  // пак: победителя выбирает стример кликами по картам — сверка с seed неприменима
+  const manualWin = String(d.draw_type || '') === 'pack' || /NASUVAN\s*PACK|выбран стримером/i.test(String(d.proof || ''));
+  const fiOk = fi === Number(d.final_index);
   const winnerOk = low(shortlist[fi]) === low(d.winner);
-  checks.push(winnerOk ? '✅ ник совпал' : '❌ ник не совпал');
-  const allOk = commitOk && listHash === d.candidates_hash && slHash === d.shortlist_hash && fi === Number(d.final_index) && winnerOk;
-  box.className = 'res ' + (allOk ? 'ok' : 'bad');
+  if (manualWin) {
+    checks.push('ℹ️ <b>победитель выбран стримером (пак)</b> — сверка с seed не применима');
+    if (d.proof) checks.push('🃏 ' + String(d.proof));
+  } else {
+    checks.push(fiOk ? '✅ победитель пересчитан' : '❌ final_index не совпал');
+    checks.push(winnerOk ? '✅ ник совпал' : '❌ ник не совпал');
+  }
+  const allOk = commitOk && listHash === d.candidates_hash && slHash === d.shortlist_hash && (manualWin || (fiOk && winnerOk));
+  box.className = 'res ' + (allOk ? 'ok' : (manualWin ? 'warn' : 'bad'));
   box.innerHTML = checks.join('<br>');
   const parts = document.getElementById('mParts');
   if (parts) {
