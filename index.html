@@ -1085,10 +1085,20 @@ async function sha256hex(str) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 function entropyOf(d) {
+  // Энтропия должна совпадать с той, что использовал бот при розыгрыше.
+  // Бот берёт ТОЛЬКО источник розыгрыша: random.org -> rotg, qrng -> qrng,
+  // drand/mix -> drand. Иначе (например, у random.org-розыгрышей, где ещё
+  // сохранялся drand-раунд для коммита) пересчёт не сходится.
+  const src = String(d.random_source || '');
   const parts = [];
-  if (d.drand_randomness) parts.push('drand:' + d.drand_randomness);
-  if (d.randomorg_value != null && d.randomorg_value !== '') parts.push('rotg:' + d.randomorg_value);
-  if (d.qrng_value != null && d.qrng_value !== '') parts.push('qrng:' + d.qrng_value);
+  const add = function (k, v) { if (v !== null && v !== undefined && v !== '') parts.push(k + ':' + v); };
+  if (src === 'random.org') add('rotg', d.randomorg_value);
+  else if (src === 'qrng') add('qrng', d.qrng_value);
+  else if (src === 'drand' || src === 'mix') add('drand', d.drand_randomness);
+  // NASUVAN PACK: источником записан сам пак, настоящий виден по сохранённому значению
+  else if (d.randomorg_value) add('rotg', d.randomorg_value);
+  else if (d.qrng_value) add('qrng', d.qrng_value);
+  else add('drand', d.drand_randomness);
   if (!parts.length) return null;
   return parts.join('|');
 }
@@ -1274,6 +1284,12 @@ async function verifyDraw(d) {
   if (d.random_source === 'race') { box.className = 'res warn'; box.textContent = 'Castle: победитель определяется гонкой — хеш не применялся'; return; }
   const K = Number(d.finalists_k || (Array.isArray(d.shortlist) ? d.shortlist.length : 0));
   const pool = poolOf(d);
+  if (d.algo === 'local') {
+    box.className = 'res warn';
+    box.textContent = '⚠ Внешний источник случайности не ответил, победитель выбран локально. Проверить этот розыгрыш нельзя.';
+    return;
+  }
+  if (d.algo === 'v2' && d.seed && d.commit_hash) return verifyWeighted(d, pool, K, box);
   if (d.algo !== 'v1' || !d.seed || !d.commit_hash) {
     // старой соли нет — проверяем то, что реально сохранено
     let msg = '';
@@ -1326,7 +1342,7 @@ async function verifyDraw(d) {
   const H2 = await hmacHex(d.seed, 'final|' + entropy + '|' + d.shortlist_hash);
   const fi = Number(BigInt('0x' + H2) % BigInt(K));
   // пак: победителя выбирает стример кликами по картам — сверка с seed неприменима
-  const manualWin = String(d.draw_type || '') === 'pack' || /NASUVAN\s*PACK|выбран стримером/i.test(String(d.proof || ''));
+  const manualWin = String(d.draw_type || '') === 'pack' || String(d.draw_type || '') === 'instant' || /NASUVAN\s*PACK|INSTANT WIN|выбран стримером/i.test(String(d.proof || ''));
   const fiOk = fi === Number(d.final_index);
   const winnerOk = low(shortlist[fi]) === low(d.winner);
   if (manualWin) {
@@ -1352,6 +1368,28 @@ async function verifyDraw(d) {
       });
     }
   }
+}
+// v2: у части участников снижен шанс. Веса зафиксированы вместе с коммитом и лежат в записи.
+async function verifyWeighted(d, pool, K, box) {
+  const checks = [], add = (ok, yes, no) => { checks.push((ok ? '✅ ' : '❌ ') + (ok ? yes : no)); return ok; };
+  let raw = {};
+  try { raw = JSON.parse(d.raw_json || '{}'); } catch (e) {}
+  if (!pool || !raw.weights || !K) { box.className = 'res warn'; box.textContent = '⚠ список участников или веса не сохранены — пересчёт невозможен'; return; }
+  const weights = pool.map((n) => (raw.weights[n] == null ? 100 : Number(raw.weights[n])));
+  const total = weights.reduce((a, b) => a + b, 0);
+  let ok = add((await sha256hex(d.seed)) === d.commit_hash, 'commit = SHA256(seed)', 'commit не совпал');
+  if (d.commit_round && d.drand_round) ok = add(Number(d.drand_round) > Number(d.commit_round), 'случайность из будущего раунда', 'раунд не позже коммита') && ok;
+  ok = add((await sha256hex(pool.join('\n'))) === d.candidates_hash, 'список участников не изменён', 'хеш списка не совпал') && ok;
+  const wh = await sha256hex(pool.map((n, i) => n + ':' + weights[i]).join('\n'));
+  ok = add(wh === raw.weights_hash, 'шансы не изменены', 'хеш шансов не совпал') && ok;
+  const h = await hmacHex(d.seed, 'weighted|' + entropyOf(d) + '|' + wh);
+  let left = Number(BigInt('0x' + h) % BigInt(total)), wi = 0;
+  while (wi < weights.length - 1 && left >= weights[wi]) { left -= weights[wi]; wi++; }
+  ok = add(low(pool[wi]) === low(d.winner), 'победитель пересчитан', 'победитель не совпал') && ok;
+  const reduced = pool.filter((n, i) => weights[i] < 100).map((n) => esc(n) + ' −' + (100 - weights[pool.indexOf(n)]) + '%');
+  checks.push('ℹ️ снижен шанс: ' + reduced.join(', '));
+  box.className = 'res ' + (ok ? 'ok' : 'bad');
+  box.innerHTML = checks.join('<br>');
 }
 async function verify(d) { return verifyDraw(d); }
 
